@@ -2801,7 +2801,6 @@ def theme_css():
                         headers={"Cache-Control": "no-cache"})
 
 
-
 # ------------------------- 账号自动保活与静默续期 -------------------------
 KEEPALIVE_LOCK = asyncio.Lock()
 KEEPALIVE_STATE = {
@@ -2989,7 +2988,7 @@ def get_keepalive_status(_=Depends(auth)):
 
 
 # ------------------------- 仓库实时更新检测、通知与一键在线升级 -------------------------
-REPO_SLUG = os.environ.get("MUSE2API_REPOSITORY", "Gebang-Studio/MusangAPI")
+REPO_SLUG = os.environ.get("MUSE2API_REPOSITORY", "210102001-rgb/MusangAPI")  # fork hardening: update-check membandingkan ke fork ini
 if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", REPO_SLUG):
     raise ValueError("Invalid MUSE2API_REPOSITORY")
 REPO_REF = os.environ.get("MUSE2API_REPO_REF", "main")
@@ -3049,19 +3048,6 @@ def _git(args: list[str], timeout: int = 30):
         timeout=timeout,
         env=env,
     )
-
-
-def _ensure_git_repo(token: str = ""):
-    """确保 BASE_DIR 已初始化为绑定 REPO_SLUG（默认 Gebang-Studio/MusangAPI）的 Git 仓库。"""
-    git_dir = os.path.join(BASE_DIR, ".git")
-    remote_url = f"https://x-access-token:{token}@github.com/{REPO_SLUG}.git" if token else f"{REPO_URL}.git"
-    if not os.path.isdir(git_dir):
-        _git(["init", "-b", "main"])
-        _git(["remote", "add", "origin", remote_url])
-    else:
-        _git(["remote", "set-url", "origin", remote_url])
-    _git(["config", "user.name", "Gebang-Studio"])
-    _git(["config", "user.email", "Gebang-Studio@users.noreply.github.com"])
 
 
 def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict:
@@ -3143,145 +3129,11 @@ def _local_is_ahead(remote_commit: str) -> bool:
     return _git(["merge-base", "--is-ancestor", remote_commit, "HEAD"]).returncode == 0
 
 
-def _local_work_at_risk(target: str) -> str:
-    """Alasan upgrade ke target akan menimpa pekerjaan lokal; "" bila aman."""
-    if _git(["rev-parse", "--verify", "-q", "HEAD"]).returncode != 0:
-        return ""  # repo baru di-init oleh updater: belum ada riwayat lokal
-    if _git(["status", "--porcelain", "--untracked-files=no"]).stdout.strip():
-        return "本地有未提交的修改，更新会覆盖它们。请先提交或丢弃修改后再更新"
-    if _git(["merge-base", "--is-ancestor", "HEAD", target]).returncode != 0:
-        return "本地有远端没有的提交（未推送或已分叉），更新会回退它们。请先推送或手动合并后再更新"
-    return ""
-
-
-def _restart_self():
-    """Jalankan ulang proses dengan perintah aslinya. Tetap hidup di nohup/terminal; systemd/Docker melihat proses yang sama."""
-    try:
-        engine.stop()
-    except Exception:
-        pass
-    try:
-        os.execv(sys.executable, sys.orig_argv)
-    except Exception:
-        log.exception("restart lewat execv gagal; keluar dan andalkan supervisor (systemd/Docker)")
-    os._exit(0)
-
-
-def _upgrade_from_github_sync() -> dict:
-    """Explicit upgrades pin one verified remote commit and preserve deployment data."""
-    if MANAGED_DEPLOYMENT:
-        raise HTTPException(409, "此实例通过镜像部署，请从配置的仓库分支构建并更新容器")
-    if GEN_LOCK.locked() or any(t.get("status") in ("queued", "processing") for t in store.tasks.values()):
-        raise HTTPException(409, "仍有任务排队或运行，请等待任务完成后更新")
-    import requests
-    import tarfile
-    target = _check_update_sync(force=True, _auto_upgrade=False).get("remote_commit", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", target):
-        raise HTTPException(502, "无法确认远端目标提交，未执行更新")
-    upgraded_via = ""
-    try:
-        _ensure_git_repo(_read_env_key("GITHUB_TOKEN"))
-        _git(["fetch", "origin", REPO_REF], timeout=45).check_returncode()
-        risk = _local_work_at_risk(target)
-        if risk:
-            raise HTTPException(409, risk)
-        for command in (["checkout", "-f", target, "--", "."],
-                        ["reset", "--mixed", target]):
-            result = _git(command, timeout=45)
-            result.check_returncode()
-        upgraded_via = "git"
-    except HTTPException:
-        raise  # tolakan pengaman: jangan jatuh ke tarball yang menimpa file yang sama
-    except Exception as exc:
-        log.warning("Git 更新未完成，尝试固定提交归档 (%s)", type(exc).__name__)
-    if not upgraded_via:
-        response = requests.get(f"https://codeload.github.com/{REPO_SLUG}/tar.gz/{target}", timeout=60)
-        if response.status_code != 200:
-            raise HTTPException(502, f"下载更新包失败 (HTTP {response.status_code})")
-        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as archive:
-            for member in archive.getmembers():
-                parts = member.name.split("/", 1)
-                if len(parts) < 2 or not parts[1]:
-                    continue
-                rel = parts[1].replace("\\", "/")
-                if rel.startswith("/") or ".." in rel.split("/") or rel == ".env" or rel.startswith("data/") or rel.startswith(".git/"):
-                    continue
-                path = os.path.join(BASE_DIR, rel)
-                if member.isdir():
-                    os.makedirs(path, exist_ok=True)
-                elif member.isfile():
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    with archive.extractfile(member) as source, open(path, "wb") as out:
-                        out.write(source.read())
-        upgraded_via = "tarball"
-    # Record what was installed, never a newer remote HEAD observed after the download.
-    with open(_installed_sha_file(), "w") as f:
-        f.write(target)
-    _UPDATE_CACHE["ts"] = 0.0
-    status = _check_update_sync(force=True, _auto_upgrade=False)
-    status["local_sha"] = target[:7]
-    status["has_update"] = bool(status.get("remote_sha") and status["remote_sha"] != target[:7])
-    status["up_to_date"] = not status["has_update"] if status.get("remote_sha") else None
-    return {"ok": True, "via": upgraded_via, "installed_sha": target,
-            "message": f"已安装版本 {_read_local_version().get('version')} ({target[:7]})", "status": status}
-
-
 @app.get("/admin/update/check")
 @app.get("/admin/repo/status")
 async def admin_check_update(force: bool = False):
     """供所有已部署节点实时检测 GitHub 官方仓库是否有新版本更新。"""
     return await asyncio.to_thread(_check_update_sync, force)
-
-
-@app.post("/admin/update/upgrade")
-@app.post("/admin/repo/pull")
-async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
-    """一键从 GitHub 官方仓库拉取最新更新并自动平滑重启服务。"""
-    res = await asyncio.to_thread(_upgrade_from_github_sync)
-    restart = payload.get("restart", True) if isinstance(payload, dict) else True
-    if restart:
-        def _delayed_restart():
-            time.sleep(0.5)  # beri waktu respons sampai ke browser
-            _restart_self()
-        threading.Thread(target=_delayed_restart, daemon=True).start()
-    return res
-
-
-@app.post("/admin/repo/push")
-async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
-    """维护者专用：将当前节点核心代码推送到 GitHub 仓库（自动过滤 .env 与 data 目录）。"""
-    msg = (payload.get("message") or "").strip() or f"chore: sync update ({time.strftime('%Y-%m-%d %H:%M:%S')})"
-    new_token = (payload.get("github_token") or "").strip()
-    if new_token:
-        _persist_env("GITHUB_TOKEN", new_token)
-        os.environ["GITHUB_TOKEN"] = new_token
-    token = new_token or _read_env_key("GITHUB_TOKEN")
-
-    def _do_push():
-        _ensure_git_repo(token)
-        existing_paths = [p for p in TRACKED_REPO_PATHS if os.path.exists(os.path.join(BASE_DIR, p))]
-        _git(["add", "--", *existing_paths])
-        st = _git(["status", "--porcelain", "--", *existing_paths])
-        committed = False
-        if st.stdout.strip():
-            c_res = _git(["commit", "-m", msg])
-            if c_res.returncode != 0:
-                raise HTTPException(500, f"Git commit 失败: {c_res.stderr or c_res.stdout}")
-            committed = True
-        p_res = _git(["push", "origin", "HEAD:main"], timeout=60)
-        if p_res.returncode != 0:
-            err = (p_res.stderr or p_res.stdout or "").strip()
-            raise HTTPException(500, f"Git push 失败: {err[:300]}")
-        _UPDATE_CACHE["ts"] = 0.0
-        status = _check_update_sync(force=True)
-        return {
-            "ok": True,
-            "committed": committed,
-            "message": "已成功提交并推送到 GitHub 仓库",
-            "status": status,
-        }
-
-    return await asyncio.to_thread(_do_push)
 
 
 @app.on_event("startup")

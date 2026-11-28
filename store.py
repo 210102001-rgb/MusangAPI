@@ -86,8 +86,14 @@ def _read(path: str, default):
 def _write(path: str, obj):
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
+    # 硬化（fork）：数据目录仅所有者可访问；账号文件仅所有者可读写。
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
     fd, tmp = tempfile.mkstemp(dir=d)
     try:
+        os.chmod(tmp, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=1)
         os.replace(tmp, path)

@@ -154,6 +154,12 @@ class Config:
         for d in (self.base_dir, self.data_dir, self.media_dir, self.download_dir,
                   self.profile_dir):
             os.makedirs(d, exist_ok=True)
+        # 硬化（fork）：账号与媒体数据目录仅所有者可访问。
+        for d in (self.data_dir, self.media_dir, self.download_dir):
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
 
 
 CFG = Config()

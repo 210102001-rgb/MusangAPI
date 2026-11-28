@@ -7,7 +7,7 @@ services:
     container_name: muse2api
     restart: always
     ports:
-      - "18610:18610"
+      - "127.0.0.1:18610:18610"  # 硬化（fork）：仅本机可访问；对外经反向代理 + TLS
     environment:
       # 管理与 API 鉴权 Key（从 .env 或宿主环境读取，留空则自动生成）
       - MUSE2API_KEY=${MUSE2API_KEY:-}
